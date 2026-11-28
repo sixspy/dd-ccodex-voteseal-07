@@ -25,9 +25,11 @@ PRODUCT_META = {
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    # 并发写争用时等待最多 5s 而非立即抛 database is locked，配合资源锁把争用收敛为 409
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 

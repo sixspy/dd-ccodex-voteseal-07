@@ -1,6 +1,7 @@
 """资源争用锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -19,18 +20,32 @@ class LockBody(BaseModel):
 
 
 def try_acquire(conn, resource_key: str, holder: str, reason: str = "") -> bool:
+    """争用安全的加锁：同 resource_key 并发只允许一个持有者。
+
+    SELECT-then-INSERT 在真并发下会撞 resource_key 的 UNIQUE 约束，
+    此处把 UNIQUE 冲突与写锁忙统一判为「资源被他人持有」，返回 False，
+    由调用方回 409，绝不让 IntegrityError 冒泡成 500。
+    """
     existing = conn.execute(
         "SELECT * FROM resource_locks WHERE resource_key=?", (resource_key,)
     ).fetchone()
-    if existing and existing["holder"] != holder:
-        return False
     if existing:
+        return existing["holder"] == holder
+    try:
+        conn.execute(
+            "INSERT INTO resource_locks(resource_key,holder,reason,created_at) VALUES(?,?,?,?)",
+            (resource_key, holder, reason, time.time()),
+        )
         return True
-    conn.execute(
-        "INSERT INTO resource_locks(resource_key,holder,reason,created_at) VALUES(?,?,?,?)",
-        (resource_key, holder, reason, time.time()),
-    )
-    return True
+    except sqlite3.IntegrityError:
+        # 另一连接已抢先插入同一 resource_key：争用败方
+        row = conn.execute(
+            "SELECT holder FROM resource_locks WHERE resource_key=?", (resource_key,)
+        ).fetchone()
+        return bool(row) and row["holder"] == holder
+    except sqlite3.OperationalError:
+        # 写锁忙（busy_timeout 内仍未取得）：按争用处理，调用方回 409
+        return False
 
 
 def release(conn, resource_key: str, holder: str | None = None) -> None:
